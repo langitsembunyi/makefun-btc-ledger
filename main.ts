@@ -1,15 +1,18 @@
 // BTC Ledger bot: capital-preservation trend follower.
 //
 // The score is final BTC x (1 - worst drawdown), so this bot trades rarely
-// and small. It buys an asset only when its BTC-quoted price is in a
+// and small. It holds at most one position, in the asset with the strongest
+// momentum, and buys only when that asset's BTC-quoted price is in a
 // confirmed multi-hour uptrend (fast EMA above slow EMA) with momentum over
 // the last few hours well above the 0.3% fee, scaled by recent volatility.
 // It exits on trend break, a volatility-scaled trailing stop, a hard stop,
 // or when portfolio drawdown from its peak reaches the guard level (then it
-// stays out for a cooldown). Position size is the 20-30% minimum chunk, at
-// most a couple of positions, and no new entries in the last steps. If it
-// somehow reaches the end without a single filled trade (the rules require
-// one), it makes one small insurance buy near the end.
+// stays out for a cooldown). After any slip of more than 0.6% from the
+// equity peak it stops opening new positions, and it skips entries in
+// disorderly volatility (stricter for RAY). Position size is the 20%
+// minimum chunk, and no new entries in the last steps. If it somehow
+// reaches the end without a single filled trade (the rules require one),
+// it makes one small insurance buy near the end.
 //
 // The bot replicates the house ledger accounting exactly (BigInt pBTC:
 // fills at the next candle's open, 0.3% fee, equity marked at latest
@@ -35,11 +38,14 @@ const P = {
   exitBand: 0.002, // exit when fast EMA falls this fraction below slow EMA
   trail: 0.02, // trailing stop base fraction (scaled by volatility)
   trailVolExp: 0.5, // trail *= (vol / 0.004) ^ exp, clamped to [0.008, 0.08]
-  stop: 0.03, // hard stop below entry fill price
+  stop: 0.02, // hard stop below entry fill price
   buyPct: 20, // percent of total holdings per buy
-  maxPos: 2, // maximum simultaneous positions
-  strongestOnly: false, // enter only the asset with the strongest momentum
-  ddGuard: 0.015, // flatten and cool down at this portfolio drawdown
+  maxPos: 1, // maximum simultaneous positions (one: correlated pairs deepen drawdowns)
+  strongestOnly: true, // enter only the asset with the strongest momentum
+  ddGuard: 0.010, // flatten and cool down at this portfolio drawdown
+  entryDdMax: 0.006, // no new entries while drawdown from peak exceeds this
+  volMaxAll: 0.010, // no entries in any asset above this per-step volatility
+  rayVolMax: 0.008, // stricter volatility cap for RAY entries
   cooldown: 64, // steps to stay out after a drawdown exit
   warmup: 24, // no entries before this step
   noEntryTail: 4, // no new entries in the last this many steps
@@ -212,6 +218,13 @@ function decide(line: string): string {
     return HOLD;
   }
   if (stepIdx <= haltedUntil || dd >= P.ddGuard) return HOLD;
+  // Once equity has slipped more than entryDdMax from its peak, stop opening
+  // new positions: re-entries after losing exits whipsaw more often than they
+  // recover, and the score punishes the drawdown either way.
+  if (dd > P.entryDdMax) return HOLD;
+  // Skip entries in disorderly volatility; RAY gets a stricter cap.
+  if (vol > P.volMaxAll) return HOLD;
+  if (asset === 'RAY' && vol > P.rayVolMax) return HOLD;
   let npos = 0;
   for (const x of assets.values()) if (x.inPos) npos += 1;
   if (npos >= P.maxPos) return HOLD;
